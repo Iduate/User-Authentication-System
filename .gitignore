@@ -37,6 +37,7 @@ staticfiles
 .env.production
 
 # Virtual environment
+.venv/
 venv/
 ENV/
 env/

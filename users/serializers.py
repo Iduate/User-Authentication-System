@@ -34,11 +34,17 @@ class UserLoginSerializer(serializers.Serializer):
 
 
 class UserSerializer(serializers.ModelSerializer):
-    """Serializer for User model."""
+    """Serializer for User model including deepidv KYC fields."""
     class Meta:
         model = User
-        fields = ['id', 'email', 'full_name']
-        read_only_fields = ['id']
+        fields = ['id', 'email', 'full_name', 'kyc_status', 'kyc_session_id', 'kyc_verification_url', 'kyc_updated_at']
+        read_only_fields = ['id', 'kyc_status', 'kyc_session_id', 'kyc_verification_url', 'kyc_updated_at']
+
+
+class KYCSessionInitSerializer(serializers.Serializer):
+    """Serializer for manually initiating a deepidv KYC verification session."""
+    redirect_url = serializers.URLField(required=False, allow_blank=True, help_text="URL to redirect user after verification")
+
 
 
 class PasswordResetRequestSerializer(serializers.Serializer):
