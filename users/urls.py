@@ -8,6 +8,8 @@ from .views import (
     PasswordResetRequestView,
     PasswordResetConfirmView,
     AuthDebugView,
+    KYCSessionView,
+    KYCWebhookView,
 )
 
 app_name = 'users'
@@ -18,10 +20,14 @@ urlpatterns = [
     path('login/', UserLoginView.as_view(), name='login'),
     path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('auth-debug/', AuthDebugView.as_view(), name='auth_debug'),
-    
+
     # User profile
     path('profile/', UserProfileView.as_view(), name='profile'),
-    
+
+    # deepidv KYC verification endpoints
+    path('kyc/session/', KYCSessionView.as_view(), name='kyc_session'),
+    path('kyc/webhook/', KYCWebhookView.as_view(), name='kyc_webhook'),
+
     # Password reset
     path('password-reset/', PasswordResetRequestView.as_view(), name='password_reset_request'),
     path('password-reset/confirm/', PasswordResetConfirmView.as_view(), name='password_reset_confirm'),

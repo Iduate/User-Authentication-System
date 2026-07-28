@@ -261,6 +261,11 @@ SWAGGER_SETTINGS = {
     'SECURITY_REQUIREMENTS': [{'Bearer': []}],  # Global security requirement
 }
 
+# deepidv KYC Integration Settings
+DEEPIDV_API_KEY = config('DEEPIDV_API_KEY', default='')
+DEEPIDV_WORKFLOW_ID = config('DEEPIDV_WORKFLOW_ID', default='')
+DEEPIDV_API_URL = config('DEEPIDV_API_URL', default='https://api.deepidv.com')
+
 # Static files settings
 STATIC_URL = '/static/'
 STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')

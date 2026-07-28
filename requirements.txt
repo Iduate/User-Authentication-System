@@ -12,6 +12,7 @@ dj-database-url==0.5.0
 # Environment and settings
 python-decouple==3.8
 redis==5.0.0
+requests>=2.28.0
 whitenoise==6.5.0
 django-cors-headers==4.3.0
 
