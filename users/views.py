@@ -17,6 +17,7 @@ from .serializers import (
     PasswordResetConfirmSerializer
 )
 from .redis_utils import generate_password_reset_token, validate_password_reset_token
+from .deepidv import create_deepidv_kyc_session
 
 User = get_user_model()
 
@@ -61,34 +62,48 @@ class UserRegistrationView(APIView):
     )
     def post(self, request):
         """
-        Register a new user.
-        
+        Register a new user and trigger deepidv KYC onboarding.
+
         Parameters:
         - email: User's email address (will be used as username)
         - full_name: User's full name
         - password: User's password
         - password_confirm: Confirmation of user's password
-        
+
         Returns:
-        - user: User information (id, email, full_name)
+        - user: User information (id, email, full_name, kyc_status, kyc_session_id, kyc_verification_url)
         - refresh: JWT refresh token
         - access: JWT access token
+        - kyc: deepidv KYC onboarding verification details
         """
         serializer = UserRegistrationSerializer(data=request.data)
         if serializer.is_valid():
             user = serializer.save()
-            
+
+            # Trigger deepidv KYC onboarding verification session
+            kyc_session = create_deepidv_kyc_session(
+                user_id=user.id,
+                email=user.email,
+                full_name=user.full_name
+            )
+
+            user.kyc_session_id = kyc_session.get('session_id')
+            user.kyc_verification_url = kyc_session.get('verification_url')
+            user.kyc_status = kyc_session.get('status', User.KYCStatus.PENDING)
+            user.save(update_fields=['kyc_session_id', 'kyc_verification_url', 'kyc_status'])
+
             # Generate tokens
             refresh = RefreshToken.for_user(user)
-            
+
             response_data = {
                 'user': UserSerializer(user).data,
                 'refresh': str(refresh),
                 'access': str(refresh.access_token),
+                'kyc': kyc_session
             }
-            
+
             return Response(response_data, status=status.HTTP_201_CREATED)
-        
+
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
@@ -366,5 +381,112 @@ class PasswordResetConfirmView(APIView):
                 return Response({
                     'detail': 'An error occurred during password reset. Please try again later.'
                 }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        
+
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class KYCStatusView(APIView):
+    """API view to check or initiate deepidv KYC verification status for the current user."""
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(
+        operation_description="Get current user's deepidv KYC verification status",
+        responses={
+            200: openapi.Response('deepidv KYC status', schema=openapi.Schema(
+                type=openapi.TYPE_OBJECT,
+                properties={
+                    'kyc_status': openapi.Schema(type=openapi.TYPE_STRING),
+                    'kyc_session_id': openapi.Schema(type=openapi.TYPE_STRING),
+                    'kyc_verification_url': openapi.Schema(type=openapi.TYPE_STRING),
+                }
+            )),
+            401: 'Authentication required'
+        }
+    )
+    def get(self, request):
+        user = request.user
+        return Response({
+            'kyc_status': user.kyc_status,
+            'kyc_session_id': user.kyc_session_id,
+            'kyc_verification_url': user.kyc_verification_url,
+        }, status=status.HTTP_200_OK)
+
+    @swagger_auto_schema(
+        operation_description="Re-initiate or launch a new deepidv KYC verification session",
+        responses={
+            200: openapi.Response('New deepidv KYC session created', schema=openapi.Schema(
+                type=openapi.TYPE_OBJECT,
+                properties={
+                    'kyc_status': openapi.Schema(type=openapi.TYPE_STRING),
+                    'kyc_session_id': openapi.Schema(type=openapi.TYPE_STRING),
+                    'kyc_verification_url': openapi.Schema(type=openapi.TYPE_STRING),
+                }
+            )),
+            401: 'Authentication required'
+        }
+    )
+    def post(self, request):
+        user = request.user
+        session = create_deepidv_kyc_session(
+            user_id=user.id,
+            email=user.email,
+            full_name=user.full_name
+        )
+        user.kyc_session_id = session.get('session_id')
+        user.kyc_verification_url = session.get('verification_url')
+        user.kyc_status = session.get('status', User.KYCStatus.PENDING)
+        user.save(update_fields=['kyc_session_id', 'kyc_verification_url', 'kyc_status'])
+
+        return Response({
+            'kyc_status': user.kyc_status,
+            'kyc_session_id': user.kyc_session_id,
+            'kyc_verification_url': user.kyc_verification_url,
+        }, status=status.HTTP_200_OK)
+
+
+class DeepIDVWebhookView(APIView):
+    """API view to process webhook notifications from deepidv."""
+    permission_classes = [AllowAny]
+
+    @swagger_auto_schema(
+        operation_description="Receive and process deepidv KYC session status webhooks",
+        responses={
+            200: 'Webhook received and processed',
+            400: 'Invalid webhook payload'
+        }
+    )
+    def post(self, request):
+        payload = request.data
+        session_id = payload.get('session_id') or payload.get('id')
+        external_id = payload.get('external_id') or payload.get('user_id')
+        status_val = payload.get('status') or payload.get('event')
+
+        if not session_id and not external_id:
+            return Response({'detail': 'Missing session_id or external_id'}, status=status.HTTP_400_BAD_REQUEST)
+
+        user = None
+        if external_id:
+            try:
+                user = User.objects.get(id=external_id)
+            except (User.DoesNotExist, ValueError):
+                pass
+
+        if not user and session_id:
+            try:
+                user = User.objects.get(kyc_session_id=session_id)
+            except User.DoesNotExist:
+                pass
+
+        if not user:
+            return Response({'detail': 'User not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        # Normalize deepidv session status
+        if status_val in ['verified', 'session.verified', 'completed', 'session.completed']:
+            user.kyc_status = User.KYCStatus.VERIFIED
+        elif status_val in ['rejected', 'session.rejected', 'failed']:
+            user.kyc_status = User.KYCStatus.REJECTED
+        elif status_val in ['in_progress', 'submitted', 'pending']:
+            user.kyc_status = User.KYCStatus.PENDING
+
+        user.save(update_fields=['kyc_status'])
+        return Response({'detail': 'KYC status updated', 'kyc_status': user.kyc_status}, status=status.HTTP_200_OK)
