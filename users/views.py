@@ -9,12 +9,17 @@ from drf_yasg.utils import swagger_auto_schema
 from drf_yasg import openapi
 
 from .throttling import LoginRateThrottle, PasswordResetRateThrottle
+from .models import KYCVerification
+from .deepidv import DeepIDVClient, DeepIDVError
 from .serializers import (
     UserRegistrationSerializer,
     UserLoginSerializer,
     UserSerializer,
     PasswordResetRequestSerializer,
-    PasswordResetConfirmSerializer
+    PasswordResetConfirmSerializer,
+    KYCStartSerializer,
+    KYCVerificationSerializer,
+    UserKYCStatusSerializer
 )
 from .redis_utils import generate_password_reset_token, validate_password_reset_token
 
@@ -366,5 +371,237 @@ class PasswordResetConfirmView(APIView):
                 return Response({
                     'detail': 'An error occurred during password reset. Please try again later.'
                 }, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
-        
+
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class KYCStartVerificationView(APIView):
+    """API view for starting deepidv identity verification session for onboarding."""
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(
+        request_body=KYCStartSerializer,
+        responses={
+            201: openapi.Response(
+                description="KYC verification session created",
+                schema=openapi.Schema(
+                    type=openapi.TYPE_OBJECT,
+                    properties={
+                        'session_id': openapi.Schema(type=openapi.TYPE_STRING),
+                        'session_url': openapi.Schema(type=openapi.TYPE_STRING),
+                        'status': openapi.Schema(type=openapi.TYPE_STRING),
+                        'expires_at': openapi.Schema(type=openapi.TYPE_STRING),
+                        'message': openapi.Schema(type=openapi.TYPE_STRING),
+                    }
+                )
+            ),
+            400: 'Bad Request / Retry Blocked',
+            401: 'Unauthorized',
+            502: 'Bad Gateway / deepidv Service Error'
+        },
+        operation_description="Trigger deepidv KYC verification flow for the authenticated user."
+    )
+    def post(self, request):
+        user = request.user
+        serializer = KYCStartSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        phone = serializer.validated_data.get('phone', '+15192223333')
+        redirect_url = serializer.validated_data.get('redirect_url')
+
+        # Check existing latest verification status
+        latest = user.latest_kyc_verification
+        if latest:
+            # If DB shows pending, query server-authoritative status from deepidv
+            if latest.status == KYCVerification.STATUS_PENDING:
+                client = DeepIDVClient()
+                try:
+                    session_resp = client.get_session(latest.session_id)
+                    server_rec = session_resp.get('session_record', {})
+                    remote_status = server_rec.get('status', KYCVerification.STATUS_PENDING)
+                    if remote_status != latest.status:
+                        latest.status = remote_status
+                        latest.save()
+                except DeepIDVError:
+                    pass  # If status check fails, proceed using cached local status
+
+            if latest.status == KYCVerification.STATUS_VERIFIED:
+                return Response({
+                    'detail': 'User identity is already verified.',
+                    'kyc_status': latest.status
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            if latest.status == KYCVerification.STATUS_PENDING:
+                return Response({
+                    'detail': 'A verification session is already in progress.',
+                    'session_id': latest.session_id,
+                    'kyc_status': latest.status,
+                    'hint': 'Complete your existing session or wait for it to conclude before retrying.'
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+            # Allow retry only after loading server-authoritative REJECTED or EXPIRED status
+            if latest.status not in [KYCVerification.STATUS_REJECTED, KYCVerification.STATUS_EXPIRED]:
+                return Response({
+                    'detail': f'Cannot restart verification in status {latest.status}.',
+                    'kyc_status': latest.status
+                }, status=status.HTTP_400_BAD_REQUEST)
+
+        # Name splitting
+        names = user.full_name.strip().split(' ', 1)
+        first_name = names[0] if names else 'User'
+        last_name = names[1] if len(names) > 1 else str(user.id)
+
+        client = DeepIDVClient()
+        try:
+            session_resp = client.create_session(
+                email=user.email,
+                first_name=first_name,
+                last_name=last_name,
+                phone=phone,
+                external_id=str(user.id),
+                redirect_url=redirect_url
+            )
+        except DeepIDVError as e:
+            return Response({
+                'detail': f'Failed to create deepidv verification session: {e.message}',
+                'hints': e.hints
+            }, status=status.HTTP_502_BAD_GATEWAY if e.status_code and e.status_code >= 500 else status.HTTP_400_BAD_REQUEST)
+
+        session_id = session_resp.get('id')
+        session_url = session_resp.get('session_url')
+        expires_at = session_resp.get('expires_at')
+
+        if not session_id:
+            return Response({
+                'detail': 'Invalid response from deepidv API: missing session id'
+            }, status=status.HTTP_502_BAD_GATEWAY)
+
+        verification = KYCVerification.objects.create(
+            user=user,
+            session_id=session_id,
+            status=KYCVerification.STATUS_PENDING
+        )
+
+        return Response({
+            'session_id': verification.session_id,
+            'session_url': session_url,
+            'status': verification.status,
+            'expires_at': expires_at,
+            'message': 'deepidv identity verification session initialized successfully.'
+        }, status=status.HTTP_201_CREATED)
+
+
+class KYCStatusView(APIView):
+    """API view for polling and retrieving server-authoritative deepidv KYC verification status."""
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(
+        manual_parameters=[
+            openapi.Parameter(
+                'session_id',
+                openapi.IN_QUERY,
+                description='deepidv session ID (defaults to user\'s latest session)',
+                type=openapi.TYPE_STRING,
+                required=False
+            )
+        ],
+        responses={
+            200: UserKYCStatusSerializer,
+            404: 'Session not found or unauthorized'
+        },
+        operation_description="Get current server-authoritative deepidv KYC verification status."
+    )
+    def get(self, request):
+        user = request.user
+        session_id = request.query_params.get('session_id')
+
+        if session_id:
+            try:
+                verification = KYCVerification.objects.get(session_id=session_id, user=user)
+            except KYCVerification.DoesNotExist:
+                return Response({
+                    'detail': 'Verification session not found or does not belong to user.'
+                }, status=status.HTTP_404_NOT_FOUND)
+        else:
+            verification = user.latest_kyc_verification
+            if not verification:
+                return Response({
+                    'is_kyc_verified': False,
+                    'kyc_status': 'UNVERIFIED',
+                    'latest_verification': None,
+                    'can_start_verification': True,
+                    'next_action': 'Start identity verification onboarding.'
+                }, status=status.HTTP_200_OK)
+
+        # Fetch server-authoritative status from deepidv API
+        client = DeepIDVClient()
+        try:
+            remote_resp = client.get_session(verification.session_id)
+            server_rec = remote_resp.get('session_record', {})
+            authoritative_status = server_rec.get('status', verification.status)
+
+            if authoritative_status != verification.status:
+                verification.status = authoritative_status
+                verification.save()
+        except DeepIDVError as e:
+            logger.warning(f"Failed to refresh deepidv session {verification.session_id}: {e.message}")
+
+        # Determine user-facing outcome details
+        status_copy = {
+            KYCVerification.STATUS_PENDING: {
+                'can_start': False,
+                'next_action': 'Verification in progress. Complete on-screen prompts or check back shortly.'
+            },
+            KYCVerification.STATUS_VERIFIED: {
+                'can_start': False,
+                'next_action': 'Identity verification complete. You may proceed with all protected features.'
+            },
+            KYCVerification.STATUS_REJECTED: {
+                'can_start': True,
+                'next_action': 'Verification rejected. Please review document requirements and try again.'
+            },
+            KYCVerification.STATUS_EXPIRED: {
+                'can_start': True,
+                'next_action': 'Verification link expired. Please start a new verification session.'
+            }
+        }.get(verification.status, {
+            'can_start': True,
+            'next_action': 'Verification status unknown. Contact support or restart.'
+        })
+
+        return Response({
+            'is_kyc_verified': user.is_kyc_verified,
+            'kyc_status': verification.status,
+            'latest_verification': KYCVerificationSerializer(verification).data,
+            'can_start_verification': status_copy['can_start'],
+            'next_action': status_copy['next_action']
+        }, status=status.HTTP_200_OK)
+
+
+class KYCProtectedActionView(APIView):
+    """API view representing a protected user onboarding action that requires server-side KYC verification."""
+    permission_classes = [IsAuthenticated]
+
+    @swagger_auto_schema(
+        responses={
+            200: 'Action allowed',
+            403: 'Forbidden - KYC verification required'
+        },
+        operation_description="Perform protected onboarding action. Server enforces authoritative VERIFIED KYC status."
+    )
+    def post(self, request):
+        # Authoritative server-side gate check
+        if not request.user.is_kyc_verified:
+            return Response({
+                'detail': 'Identity verification required before performing this protected action.',
+                'kyc_status': request.user.kyc_status,
+                'action_required': 'Complete deepidv KYC verification to unlock this feature.'
+            }, status=status.HTTP_403_FORBIDDEN)
+
+        return Response({
+            'detail': 'Protected onboarding action executed successfully.',
+            'user': request.user.email,
+            'kyc_status': request.user.kyc_status
+        }, status=status.HTTP_200_OK)
+
